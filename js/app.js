@@ -1,29 +1,26 @@
-// app.js — bootstrap, hash routing, settings wiring, refresh orchestration
+// app.js — bootstrap, hash routing, settings, toast
 (function (global) {
   'use strict';
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => document.querySelectorAll(sel);
 
-  const VIEWS = ['dashboard', 'transactions', 'categories', 'settings'];
+  const VIEWS = ['setup', 'snapshots', 'settings'];
 
   function showView(name) {
-    if (!VIEWS.includes(name)) name = 'dashboard';
+    if (!VIEWS.includes(name)) name = 'setup';
     $$('[data-view]').forEach(el => {
       el.classList.toggle('hidden', el.id !== 'view-' + name);
     });
     $$('[data-nav]').forEach(a => {
       a.classList.toggle('active', a.getAttribute('href') === '#' + name);
     });
-    if (name === 'dashboard') {
-      // Charts need to render after their canvas becomes visible
-      // (Chart.js measures container size on init).
-      requestAnimationFrame(() => Charts.renderAll());
-    }
+    if (name === 'snapshots') Snapshots.render();
+    if (name === 'setup') Setup.render();
   }
 
   function handleHash() {
-    const name = (location.hash || '#dashboard').slice(1);
+    const name = (location.hash || '#setup').slice(1);
     showView(name);
   }
 
@@ -37,14 +34,8 @@
   }
 
   function refreshAll() {
-    Categories.populateCategoryDropdowns();
-    Categories.renderList();
-    Categories.renderDashboardBudgets();
-    Transactions.renderList();
-    Transactions.renderDashboardStats();
-    if (!$('#view-dashboard').classList.contains('hidden')) {
-      Charts.renderAll();
-    }
+    Setup.render();
+    Snapshots.render();
   }
 
   function initSettings() {
@@ -73,8 +64,8 @@
       }
       try {
         await Storage.importJson(file);
-        refreshAll();
         $('#set-currency').value = Storage.getState().settings.currency;
+        refreshAll();
         toast('Backup imported');
       } catch (err) {
         alert('Import failed: ' + err.message);
@@ -87,22 +78,20 @@
       if (!confirm('Erase ALL data in this browser? This cannot be undone.')) return;
       if (!confirm('Are you absolutely sure? Export a backup first if you want it.')) return;
       Storage.wipe();
-      refreshAll();
       $('#set-currency').value = Storage.getState().settings.currency;
+      refreshAll();
       toast('All data erased');
     });
   }
 
   function init() {
-    Storage.getState(); // ensures default seed
-    Categories.init();
-    Transactions.init();
+    Storage.getState();
+    Setup.init();
+    Snapshots.init();
     initSettings();
 
     window.addEventListener('hashchange', handleHash);
     handleHash();
-
-    refreshAll();
   }
 
   global.App = { init, refreshAll, toast };

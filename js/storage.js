@@ -1,17 +1,10 @@
-// storage.js — localStorage persistence + JSON import/export
+// storage.js — localStorage persistence + JSON import/export (v2 schema)
 (function (global) {
   'use strict';
 
-  const KEY = 'budgetApp.v1';
-  const SCHEMA_VERSION = 1;
-
-  const DEFAULT_CATEGORIES = [
-    { name: 'Food',          color: '#ef4444', monthlyBudget: null },
-    { name: 'Rent',          color: '#3b82f6', monthlyBudget: null },
-    { name: 'Transport',     color: '#f59e0b', monthlyBudget: null },
-    { name: 'Entertainment', color: '#8b5cf6', monthlyBudget: null },
-    { name: 'Other',         color: '#64748b', monthlyBudget: null }
-  ];
+  const KEY = 'budgetApp.v2';
+  const OLD_KEY = 'budgetApp.v1'; // ledger schema, no longer used
+  const SCHEMA_VERSION = 2;
 
   function uid() {
     if (global.crypto && typeof global.crypto.randomUUID === 'function') {
@@ -24,8 +17,11 @@
     return {
       version: SCHEMA_VERSION,
       settings: { currency: 'USD' },
-      categories: DEFAULT_CATEGORIES.map(c => ({ id: uid(), ...c })),
-      transactions: []
+      current: {
+        income: 0,
+        expenses: []
+      },
+      snapshots: []
     };
   }
 
@@ -33,6 +29,8 @@
 
   function load() {
     if (state) return state;
+    // Clean up obsolete v1 data so it doesn't sit in localStorage forever.
+    try { localStorage.removeItem(OLD_KEY); } catch {}
     try {
       const raw = localStorage.getItem(KEY);
       if (!raw) {
@@ -40,8 +38,7 @@
         save();
         return state;
       }
-      const parsed = JSON.parse(raw);
-      state = normalize(parsed);
+      state = normalize(JSON.parse(raw));
       return state;
     } catch (err) {
       console.error('Failed to load state, starting fresh:', err);
@@ -51,32 +48,37 @@
     }
   }
 
+  function normalizeExpense(e) {
+    return {
+      id: e && e.id ? e.id : uid(),
+      name: e && typeof e.name === 'string' ? e.name : '',
+      amount: e && typeof e.amount === 'number' && isFinite(e.amount) ? e.amount : 0
+    };
+  }
+
   function normalize(obj) {
     const s = freshState();
     if (obj && typeof obj === 'object') {
       if (obj.settings && typeof obj.settings.currency === 'string') {
-        s.settings.currency = obj.settings.currency.toUpperCase().slice(0, 3);
+        s.settings.currency = obj.settings.currency.toUpperCase().slice(0, 3) || 'USD';
       }
-      if (Array.isArray(obj.categories) && obj.categories.length) {
-        s.categories = obj.categories
-          .filter(c => c && typeof c.name === 'string')
-          .map(c => ({
-            id: c.id || uid(),
-            name: c.name,
-            color: typeof c.color === 'string' ? c.color : '#64748b',
-            monthlyBudget: typeof c.monthlyBudget === 'number' ? c.monthlyBudget : null
-          }));
+      if (obj.current && typeof obj.current === 'object') {
+        if (typeof obj.current.income === 'number' && isFinite(obj.current.income)) {
+          s.current.income = obj.current.income;
+        }
+        if (Array.isArray(obj.current.expenses)) {
+          s.current.expenses = obj.current.expenses.map(normalizeExpense);
+        }
       }
-      if (Array.isArray(obj.transactions)) {
-        s.transactions = obj.transactions
-          .filter(t => t && (t.type === 'income' || t.type === 'expense') && typeof t.amount === 'number')
-          .map(t => ({
-            id: t.id || uid(),
-            type: t.type,
-            amount: t.amount,
-            categoryId: t.categoryId || null,
-            date: typeof t.date === 'string' ? t.date : new Date().toISOString().slice(0, 10),
-            note: typeof t.note === 'string' ? t.note : ''
+      if (Array.isArray(obj.snapshots)) {
+        s.snapshots = obj.snapshots
+          .filter(snap => snap && typeof snap.month === 'string' && /^\d{4}-\d{2}$/.test(snap.month))
+          .map(snap => ({
+            id: snap.id || uid(),
+            month: snap.month,
+            savedAt: typeof snap.savedAt === 'string' ? snap.savedAt : new Date().toISOString(),
+            income: typeof snap.income === 'number' && isFinite(snap.income) ? snap.income : 0,
+            expenses: Array.isArray(snap.expenses) ? snap.expenses.map(normalizeExpense) : []
           }));
       }
     }
@@ -89,72 +91,76 @@
 
   function getState() { return load(); }
 
-  // Category operations
-  function addCategory(data) {
+  // Income / expense ops on current setup
+  function setIncome(value) {
     load();
-    const cat = {
-      id: uid(),
-      name: data.name.trim(),
-      color: data.color || '#64748b',
-      monthlyBudget: data.monthlyBudget != null && data.monthlyBudget !== '' ? Number(data.monthlyBudget) : null
+    const n = Number(value);
+    state.current.income = isFinite(n) && n >= 0 ? n : 0;
+    save();
+  }
+
+  function addExpense(name, amount) {
+    load();
+    const e = { id: uid(), name: (name || '').trim(), amount: Number(amount) || 0 };
+    state.current.expenses.push(e);
+    save();
+    return e;
+  }
+
+  function updateExpense(id, patch) {
+    load();
+    const e = state.current.expenses.find(x => x.id === id);
+    if (!e) return null;
+    if (patch.name != null) e.name = patch.name.trim();
+    if (patch.amount != null) {
+      const n = Number(patch.amount);
+      e.amount = isFinite(n) && n >= 0 ? n : 0;
+    }
+    save();
+    return e;
+  }
+
+  function deleteExpense(id) {
+    load();
+    state.current.expenses = state.current.expenses.filter(e => e.id !== id);
+    save();
+  }
+
+  // Snapshots
+  function totalExpenses(expenses) {
+    return expenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  }
+
+  function findSnapshotByMonth(monthKey) {
+    load();
+    return state.snapshots.find(s => s.month === monthKey) || null;
+  }
+
+  function saveSnapshot(monthKey, opts) {
+    load();
+    if (!/^\d{4}-\d{2}$/.test(monthKey)) throw new Error('Invalid month');
+    const overwrite = opts && opts.overwrite;
+    const existing = findSnapshotByMonth(monthKey);
+    if (existing && !overwrite) return { existing, snapshot: null };
+    const data = {
+      id: existing ? existing.id : uid(),
+      month: monthKey,
+      savedAt: new Date().toISOString(),
+      income: state.current.income,
+      expenses: state.current.expenses.map(e => ({ ...e }))
     };
-    state.categories.push(cat);
+    if (existing) {
+      Object.assign(existing, data);
+    } else {
+      state.snapshots.push(data);
+    }
     save();
-    return cat;
+    return { existing: null, snapshot: data };
   }
 
-  function updateCategory(id, data) {
+  function deleteSnapshot(id) {
     load();
-    const cat = state.categories.find(c => c.id === id);
-    if (!cat) return null;
-    if (data.name != null) cat.name = data.name.trim();
-    if (data.color != null) cat.color = data.color;
-    cat.monthlyBudget = data.monthlyBudget != null && data.monthlyBudget !== ''
-      ? Number(data.monthlyBudget) : null;
-    save();
-    return cat;
-  }
-
-  function deleteCategory(id) {
-    load();
-    state.categories = state.categories.filter(c => c.id !== id);
-    // Orphan transactions: keep them but null out the categoryId
-    state.transactions.forEach(t => { if (t.categoryId === id) t.categoryId = null; });
-    save();
-  }
-
-  // Transaction operations
-  function addTransaction(data) {
-    load();
-    const tx = {
-      id: uid(),
-      type: data.type,
-      amount: Number(data.amount),
-      categoryId: data.categoryId || null,
-      date: data.date,
-      note: (data.note || '').trim()
-    };
-    state.transactions.push(tx);
-    save();
-    return tx;
-  }
-
-  function updateTransaction(id, data) {
-    load();
-    const tx = state.transactions.find(t => t.id === id);
-    if (!tx) return null;
-    if (data.type) tx.type = data.type;
-    if (data.amount != null) tx.amount = Number(data.amount);
-    if (data.categoryId !== undefined) tx.categoryId = data.categoryId || null;
-    if (data.date) tx.date = data.date;
-    if (data.note !== undefined) tx.note = (data.note || '').trim();
-    save();
-    return tx;
-  }
-
-  function deleteTransaction(id) {
-    load();
-    state.transactions = state.transactions.filter(t => t.id !== id);
+    state.snapshots = state.snapshots.filter(s => s.id !== id);
     save();
   }
 
@@ -215,17 +221,22 @@
     try {
       return new Intl.NumberFormat(undefined, { style: 'currency', currency: cur }).format(amount);
     } catch {
-      return cur + ' ' + amount.toFixed(2);
+      return cur + ' ' + Number(amount).toFixed(2);
     }
+  }
+
+  function formatMonth(monthKey) {
+    const [y, m] = monthKey.split('-');
+    return new Date(Number(y), Number(m) - 1, 1).toLocaleString(undefined, { month: 'long', year: 'numeric' });
   }
 
   global.Storage = {
     SCHEMA_VERSION,
-    getState, save,
-    addCategory, updateCategory, deleteCategory,
-    addTransaction, updateTransaction, deleteTransaction,
+    getState, save, uid,
+    setIncome, addExpense, updateExpense, deleteExpense,
+    totalExpenses, findSnapshotByMonth, saveSnapshot, deleteSnapshot,
     updateSettings,
     exportJson, importJson, wipe,
-    formatCurrency, uid
+    formatCurrency, formatMonth
   };
 })(window);
